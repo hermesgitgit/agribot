@@ -65,3 +65,23 @@ def recent_rain_mm(hours: int = 24) -> float:
     except Exception as e:
         logger.warning(f"⚠️ 查詢雨量日誌失敗，以 0 處理: {e}")
         return 0.0
+
+
+def rain_mm_for_date(date_str: str):
+    """
+    回傳指定日期（台北時間 'YYYY-MM-DD'）的雨量（mm）；該日完全沒有雨量紀錄時回 None。
+    與 recent_rain_mm 同樣取當日「最大」單筆讀數：CWA「目前雨量」若是當日累積，最大值
+    就是日雨量；若是時段雨量則會低估。供水分收支判斷「這天有沒有下雨」，不當精確雨量用。
+    """
+    try:
+        with STATE_FILE_LOCK:
+            conn = sqlite3.connect(DB_FILE)
+            row = conn.execute(
+                "SELECT MAX(precip_mm), COUNT(*) FROM rain_log WHERE ts LIKE ?", (date_str + "%",)).fetchone()
+            conn.close()
+        if not row or not row[1] or row[0] is None:
+            return None
+        return float(row[0])
+    except Exception as e:
+        logger.warning(f"⚠️ 查詢單日雨量失敗: {e}")
+        return None

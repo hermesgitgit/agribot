@@ -129,7 +129,7 @@ async def handle_local_command(chat_id, text) -> bool:
             "/harvest — 精確登記一次割收（亦可直接對我說「我收成空心菜了」）\n"
             "/harvest_stats — 查看割收週期歸納與首採積溫校準建議\n"
             "/target 空心菜 350 — 手動設定該作物的成熟目標積溫（/target 空心菜 reset 回到預設）\n"
-            "/et0 — 今日參考蒸散量與各作物需水 ETc（文山站實測推算）\n"
+            "/et0 — 水分收支：日蒸散量、各作物需水、幾天後土壤變乾（估算）\n"
             "/vision — 照片視覺生長日誌（可加作物名，例：/vision 空心菜）\n"
             "/disease — 葉部病害風險評估（高濕悶熱 × 適病溫區，事前預警）\n"
             "/kb 關鍵詞 — 直接檢索農業部出版品知識庫（例：/kb 空心菜 病害）\n"

@@ -27,7 +27,9 @@
 #   science/           科學運算層（純計算核心 + GDD 結算編排）
 #     ├─ gdd.py            作物資料庫、上下限修正式 GDD 公式（純）
 #     ├─ gdd_engine.py     逐日結算與多日回補（I/O 編排）
-#     ├─ et0.py            FAO-56 Penman-Monteith（純）
+#     ├─ et0.py            FAO-56 Penman-Monteith 日 ET₀（純）
+#     ├─ water.py          作物係數 Kc、需水 ETc、土壤乾燥速度（純）
+#     ├─ water_engine.py   日 ET₀ 結算、乾燥速度校正、水分收支報告（I/O 編排）
 #     ├─ cadence.py        割收節律歸納（純）
 #     └─ calibration.py    預測自校正：誤差驗證與回饋格式化（純）
 #   storage/           持久化層（state 交易、SQLite 四表、事件/預測/照片）

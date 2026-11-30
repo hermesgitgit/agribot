@@ -25,7 +25,7 @@ from playwright.sync_api import sync_playwright
 from config import (CWA_API_KEY, CWA_HAZARD_API, CWA_HAZARD_LOCATION, CWA_OBS_API, CWA_STATION_ID,
                     CWA_TYPHOON_API, redact)
 from logging_setup import logger
-from science.et0 import calculate_et0, safe_float as _safe_float
+from science.et0 import safe_float as _safe_float
 from scrapers.waits import smart_wait
 from watchdog import report_scraper_result
 
@@ -284,53 +284,21 @@ def fetch_cwa_observation() -> dict:
     return result
 
 
-def _crop_water_demand_block(et0_mm) -> str:
-    """
-    對每個在種作物，用其 GDD 進度推階段、配 Kc 算今日作物需水 ETc = ET₀ × Kc。
-    這是 GDD（發育階段）與 ET₀（大氣需水）的搭配：同一份 ET₀ 因各作物階段不同而
-    得出不同的實際需水。回傳可附加在 ET₀ 報告後的文字段落（無在種作物時回空字串）。
-    延遲匯入 storage/science 以免 scraper 載入期耦合。
-    """
-    from science.gdd import lookup_crop_info
-    from science.water import crop_water_demand
-    from storage.state import active_crops, crop_target_gdd, load_state
-
-    state = load_state()
-    crops = active_crops(state)
-    if not crops:
-        return ""
-    lines = ["- 各作物今日需水 ETc（= ET₀ × 作物係數 Kc，Kc 由 GDD 推估的生長階段決定）："]
-    for crop in crops:
-        cd = state.get("crops", {}).get(crop, {})
-        _, info = lookup_crop_info(crop)
-        target = crop_target_gdd(state, crop, info)
-        r = crop_water_demand(crop, cd.get("accumulated_gdd", 0.0), target, et0_mm)
-        etc_text = f"ETc ≈ {r['etc']} mm/日" if r["etc"] is not None else "ETc 無法計算"
-        lines.append(f"  · {crop}：{r['stage']}、Kc≈{r['kc']} → {etc_text}")
-    lines.append("  （ETc 為階段化的需水估算，不確定性高於 ET₀，仍以土壤濕度實測為最終裁判。）")
-    return "\n" + "\n".join(lines)
-
-
 def get_et0_report() -> str:
-    """取得文山站即時觀測並計算 ET₀，回傳給 AI / 使用者的文字報告（含各在種作物的需水 ETc）。"""
+    """
+    回傳給 AI / 使用者的水分收支報告：日 ET₀、各作物需水 ETc、土壤乾燥速度與
+    「幾天後跌破乾燥警戒」的估算（組裝在 science/water_engine.py）。
+    2026-12-01 起不再拿文山站「某一刻」的觀測當整天算——溫濕度改用園區整天的實測，
+    測站只借風速與雨量；所以測站暫時失聯時報告仍然出得來。
+    延遲匯入 science/storage 以免 scraper 載入期耦合。
+    """
+    from science.water_engine import build_water_report
+    from storage.water_log import record_cwa_obs
+
     obs = fetch_cwa_observation()
+    if obs:
+        record_cwa_obs(obs)
+    report = build_water_report(today_rain_mm=obs.get("precipitation") if obs else None)
     if not obs:
-        return "【ET₀ 蒸散量】目前無法取得文山站觀測資料（請確認 CWA_API_KEY 設定與測站狀態）。"
-    res = calculate_et0(obs)
-    if res["et0"] is None:
-        return f"【ET₀ 蒸散量】無法計算：{res['quality_note']}"
-    rain = obs.get("precipitation")
-    rain_text = f"，今日降水 {rain} mm" if rain is not None else ""
-    balance = ""
-    if rain is not None:
-        net = round(rain - res["et0"], 2)
-        balance = f"\n- 粗略水分收支：降水 {rain} − 蒸散 {res['et0']} = {net} mm（負值代表淨失水）"
-    crop_block = _crop_water_demand_block(res["et0"])
-    return (
-        f"【ET₀ 參考蒸散量 — 文山站實測推算】\n"
-        f"- 觀測時間：{obs.get('obs_time', '未知')}\n"
-        f"- 今日 ET₀ ≈ {res['et0']} mm/日{rain_text}{balance}\n"
-        f"- 計算輸入：{res['inputs_used']}\n"
-        f"- 數據成色：{res['quality_note']}{crop_block}\n"
-        f"（註：ET₀ 為有物理依據的估算值而非直接量測，請結合土壤濕度實測綜合判斷。）"
-    )
+        report += "\n（文山站觀測暫時取不到：今日雨量從缺，風速沿用先前紀錄或預設值。）"
+    return report

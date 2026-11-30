@@ -196,6 +196,12 @@ async def check_and_update_gdd() -> str:
             save_daily_summary_for_date(d_str)
         except Exception as ds_err:
             logger.warning(f"⚠️ [Daily Summary] 結算 {d_str} 日彙總失敗: {ds_err}")
+    # 日彙總補齊後接著結算日 ET₀（水分收支用；與作物無關、失敗不影響 GDD）
+    try:
+        from science.water_engine import backfill_daily_et0
+        backfill_daily_et0()
+    except Exception as et_err:
+        logger.warning(f"⚠️ [Water Engine] 結算日 ET₀ 失敗: {et_err}")
     try:
         evaluate_due_predictions()
     except Exception as pe_err:

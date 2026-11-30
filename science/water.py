@@ -96,3 +96,64 @@ def crop_water_demand(crop_name: str, accumulated_gdd: float, target_gdd: float,
         except (TypeError, ValueError):
             etc = None
     return {"stage": growth_stage(frac), "kc": kc, "etc": etc, "frac": round(frac, 3)}
+
+
+# ======================================================================
+# 土壤乾燥速度 — 把「蒸散幾公釐」接到「含水率掉幾 %」
+# ======================================================================
+# 理論換算：含水率是體積比，根區深度 D mm 的土層每失去 1 mm 的水，含水率下降 100/D 個百分點。
+# 實測校正：理論值不知道探針埋多深、土壤排水多快，所以另外拿「無雨也沒澆水的日子」
+# 實際掉了幾 % 去除以當天的 ET₀，得到「每 1 mm ET₀ 對應含水率下降幾 %」的經驗係數。
+# 這個係數把 Kc、根區深度、土質一起吸收進去，樣本夠多時比理論值可信。
+DRYDOWN_MIN_SAMPLES = 3     # 少於此數不做實測校正，只給理論值
+DRYDOWN_MIN_ET0_MM = 0.5    # ET₀ 太小的日子（陰雨冷天）比值不穩定，不納入
+
+
+def mm_per_pct(root_depth_mm: float) -> float:
+    """把根區含水率拉高（或降低）1 個百分點所對應的水量（mm；1 mm ＝ 每平方公尺 1 公升）。"""
+    return round(root_depth_mm / 100.0, 2)
+
+
+def theoretical_drydown_pct(etc_mm, root_depth_mm: float):
+    """理論乾燥速度（含水率每日下降幾個百分點）＝ ETc ÷ 根區深度 × 100。輸入缺值回 None。"""
+    if etc_mm is None or not root_depth_mm or root_depth_mm <= 0:
+        return None
+    return round(float(etc_mm) / float(root_depth_mm) * 100.0, 2)
+
+
+def drydown_coefficient(samples):
+    """
+    由 [(et0_mm, 實測含水率日降幅_pct), ...] 求經驗係數（每 1 mm ET₀ 掉幾 %），取中位數抗離群。
+    只收 ET₀ ≥ DRYDOWN_MIN_ET0_MM 且降幅為正的樣本（降幅 ≤ 0 代表有澆水或下雨）。
+    有效樣本少於 DRYDOWN_MIN_SAMPLES 時回 None。回傳 {"k": 係數, "n": 樣本數}。
+    """
+    ratios = []
+    for et0, drop in samples or []:
+        try:
+            et0, drop = float(et0), float(drop)
+        except (TypeError, ValueError):
+            continue
+        if et0 >= DRYDOWN_MIN_ET0_MM and drop > 0:
+            ratios.append(drop / et0)
+    if len(ratios) < DRYDOWN_MIN_SAMPLES:
+        return None
+    ratios.sort()
+    mid = len(ratios) // 2
+    k = ratios[mid] if len(ratios) % 2 else (ratios[mid - 1] + ratios[mid]) / 2.0
+    return {"k": round(k, 3), "n": len(ratios)}
+
+
+def days_until_dry(theta_now, dry_threshold, rate_pct_per_day):
+    """
+    照目前乾燥速度、且期間不下雨不澆水，幾天後含水率跌破乾燥警戒。
+    已低於警戒回 0.0；速度不明或非正值回 None。
+    """
+    try:
+        theta_now, dry_threshold = float(theta_now), float(dry_threshold)
+    except (TypeError, ValueError):
+        return None
+    if theta_now <= dry_threshold:
+        return 0.0
+    if rate_pct_per_day is None or rate_pct_per_day <= 0:
+        return None
+    return round((theta_now - dry_threshold) / rate_pct_per_day, 1)

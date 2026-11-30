@@ -39,6 +39,7 @@ from scrapers.cwa import fetch_cwa_observation, get_cwa_alerts_report, get_cwa_w
 from storage.events import load_fertilizer_events
 from storage.pushlog import record_push
 from storage.rain import record_rain
+from storage.water_log import record_cwa_obs
 from storage.state import load_state
 from tg.api import send_telegram_message
 
@@ -162,6 +163,7 @@ async def hourly_safety_check_loop():
                 obs = await asyncio.to_thread(fetch_cwa_observation)
                 if obs:
                     record_rain(obs.get("precipitation"))
+                    record_cwa_obs(obs)  # 風速／氣壓：日 ET₀ 要用日平均，園區沒有這兩項
             except Exception as rain_err:
                 logger.warning(f"⚠️ [Sentinel] 雨量記錄失敗，略過此項: {rain_err}")
 

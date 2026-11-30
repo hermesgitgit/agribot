@@ -16,7 +16,7 @@ agribot pairs a **deterministic science layer** with an **LLM interpreter**: phy
 
 **Agronomic reasoning (deterministic core)**
 - **GDD engine** — multi-crop growing-degree-day accumulation with per-crop base/upper temperatures.
-- **Water demand** — ET₀ via FAO-56 Penman–Monteith, converted to crop water demand (ETc) through a growth-stage crop coefficient (Kc).
+- **Water balance** — daily ET₀ via FAO-56 Penman–Monteith from on-site temperature/humidity, converted to crop water demand (ETc) through a growth-stage crop coefficient (Kc), then to a soil-moisture dry-down rate (calibrated against rain-free days) and a days-until-dry estimate.
 - **Disease early-warning** — a two-pathway "disease pressure" index (leaf-wetness from humidity/dew duration; rain-splash from actual rainfall) that flags foliar disease risk *before* lesions appear, then deterministically attaches official prevention guidance from the knowledge base.
 - **Harvest cadence**, **prediction self-calibration**, and **photo-based growth cross-check** against the GDD model.
 

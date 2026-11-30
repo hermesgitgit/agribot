@@ -556,6 +556,141 @@ def test_harvest_calibration():
         S.STATE_FILE, H.DB_FILE, H.HARVEST_TABLE_READY = old_state, old_db, old_ready
 
 
+# ======================================================================
+# 水分收支：日 ET₀ → 乾燥速度 → 幾天後跌破警戒（需臨時 DB）
+# ======================================================================
+def test_water_balance():
+    section("水分收支（日 ET₀、乾燥速度校正、接上土壤含水率）")
+    import datetime
+    import json
+    import sqlite3
+    import tempfile
+    import storage.history as Hi
+    import storage.rain as R
+    import storage.state as S
+    import storage.summaries as Su
+    import storage.water_log as WL
+    from config import TZ_TAIPEI
+    from science.et0 import calculate_daily_et0, calculate_et0
+    from science.water import (days_until_dry, drydown_coefficient, mm_per_pct,
+                               theoretical_drydown_pct)
+    from science import water_engine as WE
+
+    # --- 純計算 ---
+    summer = calculate_daily_et0(34, 27, rh_max=90, rh_min=55, wind_10m=3,
+                                 target_date=datetime.datetime(2026, 7, 15))
+    winter = calculate_daily_et0(18, 13, rh_max=95, rh_min=75, wind_10m=3,
+                                 target_date=datetime.datetime(2026, 1, 15))
+    check("夏季晴熱日 ET₀ 落在 3~7 mm", 3.0 <= summer["et0"] <= 7.0, str(summer["et0"]))
+    check("冬季濕冷日 ET₀ 明顯較低", 0 < winter["et0"] < summer["et0"] / 2, str(winter["et0"]))
+    check("無日照時數→由日夜溫差推估並標明", "Hargreaves" in summer["quality_note"])
+    check("缺氣溫→不計算", calculate_daily_et0(None, 20)["et0"] is None)
+    check("舊快照介面：缺濕度→None", calculate_et0({"air_temperature": 25})["et0"] is None)
+    snap = calculate_et0({"air_temperature": 30, "relative_humidity": 70},
+                         datetime.datetime(2026, 7, 15))
+    check("舊快照介面：不再用一成輻射的粗估（>3 mm）並標明單一時刻",
+          snap["et0"] > 3.0 and "單一時刻" in snap["quality_note"], str(snap["et0"]))
+
+    check("理論乾燥速度 4mm÷200mm＝每日 2 個百分點", theoretical_drydown_pct(4.0, 200) == 2.0)
+    check("拉高 1 個百分點需 2 mm", mm_per_pct(200) == 2.0)
+    check("樣本不足 3 個→不校正", drydown_coefficient([(4, 1.2), (4, 1.0)]) is None)
+    coef = drydown_coefficient([(4, 1.2), (4, 2.0), (5, 2.0), (4, -3.0), (0.2, 1.0)])
+    check("校正取中位數、濾掉澆水日與 ET₀ 過小日", coef == {"k": 0.4, "n": 3}, str(coef))
+    check("幾天後變乾 (34-30)/2＝2 天", days_until_dry(34, 30, 2.0) == 2.0)
+    check("已低於警戒→0；速度為零→None",
+          days_until_dry(28, 30, 2.0) == 0.0 and days_until_dry(34, 30, 0) is None)
+
+    # --- 接資料庫 ---
+    tmp = tempfile.mkdtemp()
+    db = os.path.join(tmp, "agri.db")
+    mods = (Hi, R, Su, WL)
+    old_dbs = [m.DB_FILE for m in mods]
+    old_state = S.STATE_FILE
+    for m in mods:
+        m.DB_FILE = db
+    S.STATE_FILE = os.path.join(tmp, "state.json")
+    try:
+        now = datetime.datetime.now(TZ_TAIPEI)
+        c = sqlite3.connect(db)
+        c.executescript(
+            "CREATE TABLE daily_summaries (date TEXT PRIMARY KEY, data TEXT);"
+            "CREATE TABLE rain_log (ts TEXT PRIMARY KEY, precip_mm REAL);"
+            "CREATE TABLE sensor_history (timestamp TEXT PRIMARY KEY, air_temperature TEXT,"
+            " air_humidity TEXT, soil_temperature TEXT, soil_humidity TEXT, soil_ec TEXT);")
+        # 過去 6 天：無雨、土壤含水率日均值每天掉 1.5 個百分點
+        for i in range(6, 0, -1):
+            d = (now - datetime.timedelta(days=i)).strftime("%Y-%m-%d")
+            summ = {"air_temperature": {"min": 22.0, "max": 31.0, "mean": 26.0, "n": 24},
+                    "air_humidity": {"min": 60.0, "max": 95.0, "mean": 80.0, "n": 24},
+                    "soil_humidity": {"min": 30.0, "max": 45.0, "mean": 32.5 + 1.5 * i, "n": 24}}
+            c.execute("INSERT INTO daily_summaries VALUES (?,?)", (d, json.dumps(summ)))
+            c.execute("INSERT INTO rain_log VALUES (?,?)", (d + " 12:00:00", 0.0))
+        # 取樣太少的一天（n=3）不該被結算；放在 7 天前
+        d7 = (now - datetime.timedelta(days=7)).strftime("%Y-%m-%d")
+        c.execute("INSERT INTO daily_summaries VALUES (?,?)", (d7, json.dumps(
+            {"air_temperature": {"min": 22.0, "max": 23.0, "mean": 22.5, "n": 3}})))
+        # 近 24 小時每小時一筆感測值，最新土壤含水率 33%
+        for h in range(23, -1, -1):
+            ts = (now - datetime.timedelta(hours=h, minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+            c.execute("INSERT INTO sensor_history VALUES (?,?,?,?,?,?)",
+                      (ts, f"{22 + (9 if 10 <= (now.hour - h) % 24 <= 15 else 0)} ℃",
+                       "80 %", "24 ℃", "33.0 %", "0.8 ds/m"))
+        c.commit()
+        c.close()
+        crop = "空心菜 (Water Spinach)"
+        S.update_state(lambda st: st.update({
+            "dry_threshold": 30.0, "crop_name": crop,
+            "crops": {crop: {"accumulated_gdd": 210.0, "last_gdd_date": "", "active": True}}}))
+
+        check("回補 6 天的日 ET₀（取樣不足那天跳過）", WE.backfill_daily_et0() == 6)
+        check("再跑一次不重複結算（冪等）", WE.backfill_daily_et0() == 0)
+        rows = WL.load_daily_et0(30)
+        check("每筆 ET₀ 合理且帶當日雨量 0", len(rows) == 6 and all(
+            2.0 < r["et0"] < 7.0 and r["rain_mm"] == 0.0 for r in rows), str(rows[:1]))
+        samples = WE.drydown_samples(rows, Su.load_all_daily_summaries())
+        check("5 組連續無雨日樣本、降幅皆 1.5", len(samples) == 5 and all(
+            abs(dp - 1.5) < 1e-6 for _, dp in samples), str(samples))
+
+        rep = WE.build_water_report(today_rain_mm=0.0)
+        import re as _re
+        m = _re.search(r"實測校正）：含水率每日約下降 ([0-9.]+) 個百分點（近三週 5 個無雨日樣本", rep)
+        check("報告含實測校正的乾燥速度（≈每日 1.5 個百分點）",
+              bool(m) and abs(float(m.group(1)) - 1.5) < 0.05, rep)
+        check("報告接上土壤含水率：33%→30%、每日 1.5＝約 2.0 天",
+              "目前土壤含水率 33.0%" in rep and "約 2.0 天後跌破警戒" in rep, rep)
+        check("報告含各作物需水與水量換算", crop in rep and "ETc" in rep and "約需 2.0 mm" in rep)
+        check("近 24 小時 ET₀ 有算出來", "近 24 小時參考蒸散量 ET₀ ≈" in rep, rep)
+
+        # 雨量不明的日子不能當校正樣本
+        c = sqlite3.connect(db)
+        c.execute("DELETE FROM rain_log")
+        c.execute("UPDATE et0_daily SET rain_mm = NULL")
+        c.commit()
+        c.close()
+        rep2 = WE.build_water_report()
+        check("雨量不明→不校正、只給理論值", "樣本不足" in rep2 and "照理論值" in rep2, rep2)
+
+        # 感測器離線：不拿舊值推估
+        c = sqlite3.connect(db)
+        c.execute("DELETE FROM sensor_history")
+        old_ts = (now - datetime.timedelta(hours=9)).strftime("%Y-%m-%d %H:%M:%S")
+        c.execute("INSERT INTO sensor_history VALUES (?,?,?,?,?,?)",
+                  (old_ts, "25 ℃", "80 %", "24 ℃", "33.0 %", "0.8"))
+        c.commit()
+        c.close()
+        rep3 = WE.build_water_report()
+        check("讀數過舊→明說不推估", "不拿舊值推估" in rep3 and "天後跌破" not in rep3, rep3)
+
+        WL.record_cwa_obs({"wind_speed": 3.0, "air_pressure": 1010.0})
+        WL.record_cwa_obs({"wind_speed": None, "air_pressure": None})
+        w, pr, n = WL.wind_pressure_between("2000-01-01 00:00:00", "2999-01-01 00:00:00")
+        check("測站風速日誌：缺值那筆不寫入", (w, pr, n) == (3.0, 1010.0, 1), str((w, pr, n)))
+    finally:
+        for m, old in zip(mods, old_dbs):
+            m.DB_FILE = old
+        S.STATE_FILE = old_state
+
+
 def main():
     print("===== agribot 行為回歸測試 =====")
     test_classify_confirmation()
@@ -575,6 +710,7 @@ def main():
     test_report_resilience()
     test_harvest_calibration()
     test_readonly_toolset()
+    test_water_balance()
     print_model_checklist()
     print(f"\n===== 結果：{_PASS} 通過 / {_FAIL} 失敗 =====")
     sys.exit(1 if _FAIL else 0)
