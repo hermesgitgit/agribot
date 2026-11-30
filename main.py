@@ -26,7 +26,7 @@ from bridge.server import bridge_server_loop
 from config import TELEGRAM_CHAT_ID
 from logging_setup import logger
 from science.gdd import GDD_BACKFILL_MAX_DAYS
-from science.gdd_engine import check_and_update_gdd
+from science.gdd_engine import check_and_update_gdd, recalc_winter_crops_once
 from services.push import scheduled_push_loop
 from storage.pushlog import record_push
 from services.sentinel import hourly_safety_check_loop
@@ -55,6 +55,16 @@ async def main():
     except Exception as e:
         logger.warning(f"⚠️ [Watchdog] 啟動通知發送失敗: {e}")
     
+    # 一次性：秋冬作物積溫改用新參數重算（必須排在每日結算之前，新舊參數才不會混在一起；
+    # 跑過會在 state 留記號，之後每次啟動直接略過）
+    try:
+        recalc_msg = await asyncio.to_thread(recalc_winter_crops_once)
+        if recalc_msg:
+            await send_telegram_message(int(TELEGRAM_CHAT_ID), recalc_msg)
+            record_push("積溫重算報告", recalc_msg)
+    except Exception as e:
+        logger.warning(f"⚠️ [GDD Recalc] 積溫重算發生異常（維持原值）: {e}")
+
     # 啟動時先檢查並計算昨日的 GDD
     try:
         logger.info("🌱 [GDD Startup] 偵測到 Bot 啟動，嘗試執行 GDD 每日積溫結算檢查...")

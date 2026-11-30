@@ -32,8 +32,8 @@ from science.gdd import (
 )
 from storage.history import query_history_records
 from storage.predictions import evaluate_due_predictions
-from storage.state import active_crops, load_state, update_state
-from storage.summaries import save_daily_summary_for_date
+from storage.state import active_crops, crop_target_gdd, load_state, update_state
+from storage.summaries import load_all_daily_summaries, save_daily_summary_for_date
 from storage.temp_log import get_sample_hours_for_date, get_temps_for_date
 
 
@@ -273,3 +273,119 @@ async def check_and_update_gdd() -> str:
     log_msg = header + "\n\n" + "\n\n".join(sections)
     logger.info(f"✅ [GDD Engine] 結算完成:\n{log_msg}")
     return log_msg
+
+
+# ======================================================================
+# 一次性重算：2026-12-01 秋冬作物補上專屬積溫參數後，把已累計的積溫改用新參數重算
+# ======================================================================
+# 這 8 種作物原本借用預設參數（基溫 10℃），冬天的積溫被少算一大截。新參數只影響
+# 上線之後的每日結算；已經累計的那一段要另外重算，進度才不會新舊參數混在一起。
+# 做法：state 沒有記每種作物的起算日，但日彙總永久保存了每天的最高／最低溫——
+# 用「預設參數」從最後結算日往回逐日加總，加到與現存累計值吻合的那一天就是起算日；
+# 再用新參數把同一段日子重算一遍。對不上（差距超過容許值）的作物不動、照實回報。
+# 只跑一次：完成後在 state["migrations"] 留記號；原值存進該作物的 gdd_before_recalc 供還原。
+# 使用者已於 2026-12-01 同意上線後重算。
+WINTER_RECALC_ID = "gdd_recalc_winter_20261201"
+WINTER_RECALC_KEYS = (
+    "白蘿蔔 (Radish)", "菠菜 (Spinach)", "大頭菜 (Kohlrabi)", "蔥 (Green Onion)",
+    "青花筍 (Broccolini)", "雞腿芥蘭 (Chinese Kale)", "A菜 (Leaf Lettuce)",
+    "大葉茼蒿 (Garland Chrysanthemum)",
+)
+
+
+def _infer_cycle_start(days, accumulated: float, t_base: float, t_upper: float):
+    """
+    days：[(日期, t_min, t_max)] 由舊到新，最後一筆是最後結算日。
+    以給定參數往回逐日加總，回傳 (起算日, 加總值)——取與 accumulated 最接近的那個起點。
+    """
+    best, total = (None, None), 0.0
+    for date_str, t_min, t_max in reversed(days):
+        total += gdd_from_minmax(t_min, t_max, t_base, t_upper)
+        if best[1] is None or abs(total - accumulated) < abs(best[1] - accumulated):
+            best = (date_str, round(total, 2))
+        if total > accumulated + 50:   # 已明顯超過，不必再往回
+            break
+    return best
+
+
+def recalc_winter_crops_once():
+    """
+    上線後第一次啟動時執行一次（見上方說明）。回傳要推播給使用者的報告字串；
+    已執行過、或日彙總尚不可用時回 None（後者不留記號，下次啟動再試）。
+    """
+    state = load_state()
+    if WINTER_RECALC_ID in (state.get("migrations") or []):
+        return None
+    try:
+        summaries = load_all_daily_summaries()
+    except Exception as e:
+        logger.warning(f"⚠️ [GDD Recalc] 讀不到日彙總，本次不重算（下次啟動再試）: {e}")
+        return None
+    all_days = []
+    for d in sorted(summaries):
+        at = (summaries[d] or {}).get("air_temperature") or {}
+        if at.get("min") is not None and at.get("max") is not None:
+            all_days.append((d, at["min"], at["max"]))
+    if not all_days:
+        return None
+
+    default = lookup_crop_info(DEFAULT_CROP_KEY)[1]
+    plans, skipped = {}, []
+    for crop in active_crops(state):
+        key, info = lookup_crop_info(crop)
+        if key not in WINTER_RECALC_KEYS:
+            continue
+        cd = state.get("crops", {}).get(crop, {})
+        last = cd.get("last_gdd_date") or ""
+        try:
+            acc = float(cd.get("accumulated_gdd", 0.0))
+        except (TypeError, ValueError):
+            acc = 0.0
+        days = [x for x in all_days if x[0] <= last]
+        if not last or acc <= 0 or not days:
+            skipped.append(f"{crop}：尚無累計或缺日彙總")
+            continue
+        start, matched = _infer_cycle_start(days, acc, default["t_base"], default["t_upper"])
+        if start is None or abs(matched - acc) > max(3.0, acc * 0.02):
+            skipped.append(f"{crop}：反推不出起算日（最接近 {matched}、現存 {acc}）")
+            continue
+        new_acc = round(sum(gdd_from_minmax(t_min, t_max, info["t_base"], info["t_upper"])
+                            for d, t_min, t_max in days if d >= start), 2)
+        plans[crop] = {"old": acc, "new": new_acc, "start": start, "last": last,
+                       "target": crop_target_gdd(state, crop, info)}
+
+    def _apply(st):
+        done = []
+        for crop, p in plans.items():
+            cd = st.get("crops", {}).get(crop)
+            # 規劃到寫入之間若被別的路徑動過（結算、重新起算），就不覆蓋
+            if (not isinstance(cd, dict) or cd.get("last_gdd_date") != p["last"]
+                    or abs(float(cd.get("accumulated_gdd", 0.0)) - p["old"]) > 0.01):
+                continue
+            cd["gdd_before_recalc"] = {"accumulated_gdd": p["old"], "cycle_start": p["start"],
+                                       "recalc_id": WINTER_RECALC_ID}
+            cd["accumulated_gdd"] = p["new"]
+            done.append(crop)
+        st.setdefault("migrations", [])
+        if WINTER_RECALC_ID not in st["migrations"]:
+            st["migrations"].append(WINTER_RECALC_ID)
+        return done
+
+    done = update_state(_apply)
+    if not done and not skipped:
+        return None
+    lines = ["📐 【積溫重算】秋冬作物補上專屬積溫參數，已把先前用預設參數（基溫 10℃）累計的積溫改用新參數重算："]
+    for crop in done:
+        p = plans[crop]
+        pct = round(p["new"] / p["target"] * 100) if p["target"] else 0
+        lines.append(f"🌱 {crop}：{p['old']} → {p['new']} ℃-day（{p['start']} 起算；"
+                     f"目標 {p['target']}，進度 {pct}%）")
+    for crop in plans:
+        if crop not in done:
+            skipped.append(f"{crop}：重算期間狀態有變動，未覆蓋")
+    if skipped:
+        lines.append("未重算（維持原值）：" + "；".join(skipped))
+    lines.append("（起算日由現存累計值反推；原值已保留在狀態檔，可還原。此重算只執行這一次。）")
+    msg = "\n".join(lines)
+    logger.info(f"✅ [GDD Recalc] {msg}")
+    return msg

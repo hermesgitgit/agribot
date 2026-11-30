@@ -277,6 +277,22 @@ def test_science_sanity():
     check("GDD 暖日為正", gdd_from_minmax(20, 30, 10, 35) > 0)
     check("GDD 冷日為 0（皆低於基溫）", gdd_from_minmax(5, 8, 10, 35) == 0)
     check("生長階段 幼苗≠成熟", growth_stage(0.0) != growth_stage(0.95))
+    # 2026-12-01 秋冬作物：積溫參數與名稱比對
+    from science.gdd import DEFAULT_CROP_KEY, lookup_crop_info, match_crop_key
+    winter = ["白蘿蔔", "菠菜", "大頭菜", "蔥", "青花筍", "雞腿芥蘭", "A菜", "大葉茼蒿"]
+    check("8 種秋冬作物都有專屬積溫參數、基溫低於預設的 10℃",
+          all(lookup_crop_info(c)[0] != DEFAULT_CROP_KEY and lookup_crop_info(c)[1]["t_base"] < 10
+              for c in winter), str([lookup_crop_info(c)[0] for c in winter]))
+    check("涼日（12~18℃）菠菜積溫 11、預設作物只有 5",
+          gdd_from_minmax(12, 18, 4, 24) == 11.0 and gdd_from_minmax(12, 18, 10, 30) == 5.0)
+    check("洋蔥不被蔥搶走、青蔥對到蔥、茼蒿對到大葉茼蒿",
+          match_crop_key("洋蔥") == "洋蔥 (Onion)" and match_crop_key("青蔥") == "蔥 (Green Onion)"
+          and match_crop_key("茼蒿") == "大葉茼蒿 (Garland Chrysanthemum)")
+    check("既有比對不變：水果玉米→玉米、空心菜→標準鍵、沒聽過的作物保留原名",
+          match_crop_key("水果玉米") == "玉米 (Corn)"
+          and match_crop_key("空心菜") == "空心菜 (Water Spinach)"
+          and match_crop_key("火龍果") == "火龍果" and match_crop_key("") == "")
+    check("紅蘿蔔不會誤對到白蘿蔔", lookup_crop_info("紅蘿蔔")[0] == DEFAULT_CROP_KEY)
     check("作物係數 Kc 為正", crop_kc("空心菜 (Water Spinach)", 0.5) > 0)
 
 
@@ -600,6 +616,16 @@ def test_water_balance():
     check("已低於警戒→0；速度為零→None",
           days_until_dry(28, 30, 2.0) == 0.0 and days_until_dry(34, 30, 0) is None)
 
+    from science.water import _DEFAULT_KC, crop_kc, lookup_kc
+    check("Kc 表：白蘿蔔／菠菜／蔥 滿冠期各有專屬值",
+          (crop_kc("白蘿蔔", 0.7), crop_kc("菠菜", 0.7), crop_kc("蔥", 0.7)) == (0.90, 1.00, 1.00))
+    check("Kc 比對：洋蔥不被蔥搶走、青蔥對到蔥、水果玉米對到玉米",
+          lookup_kc("洋蔥")[0][2] == 0.75 and lookup_kc("青蔥")[0][2] == 1.00
+          and lookup_kc("水果玉米")[0][1] == 1.15)
+    check("Kc 比對：萵苣 (Lettuce) 仍精確命中、沒聽過的作物用預設",
+          lookup_kc("萵苣 (Lettuce)") == ((0.45, 1.00, 0.95), True)
+          and lookup_kc("火龍果") == (_DEFAULT_KC, False))
+
     # --- 接資料庫 ---
     tmp = tempfile.mkdtemp()
     db = os.path.join(tmp, "agri.db")
@@ -691,6 +717,57 @@ def test_water_balance():
         S.STATE_FILE = old_state
 
 
+# ======================================================================
+# 一次性積溫重算（秋冬作物改用新參數；需臨時 DB）
+# ======================================================================
+def test_winter_gdd_recalc():
+    section("秋冬作物積溫一次性重算")
+    import json
+    import sqlite3
+    import tempfile
+    import storage.state as S
+    import storage.summaries as Su
+    from science import gdd_engine as G
+
+    tmp = tempfile.mkdtemp()
+    db = os.path.join(tmp, "agri.db")
+    old_db, old_state = Su.DB_FILE, S.STATE_FILE
+    Su.DB_FILE = db
+    S.STATE_FILE = os.path.join(tmp, "state.json")
+    try:
+        check("日彙總不可用→不重算、不留記號",
+              G.recalc_winter_crops_once() is None and "migrations" not in S.load_state())
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE daily_summaries (date TEXT PRIMARY KEY, data TEXT)")
+        # 10 天、每天 12~20℃：預設參數（基溫 10）每天 6；白蘿蔔新參數（基溫 5）每天 11
+        for day in range(1, 11):
+            c.execute("INSERT INTO daily_summaries VALUES (?,?)", (f"2026-11-{day:02d}", json.dumps(
+                {"air_temperature": {"min": 12.0, "max": 20.0, "mean": 16.0, "n": 24}})))
+        c.commit()
+        c.close()
+        S.update_state(lambda st: st.update({"crop_name": "白蘿蔔", "crops": {
+            "白蘿蔔": {"accumulated_gdd": 36.0, "last_gdd_date": "2026-11-10", "active": True},   # 6 天
+            "菠菜": {"accumulated_gdd": 1000.0, "last_gdd_date": "2026-11-10", "active": True},  # 對不上
+            "蔥": {"accumulated_gdd": 12.0, "last_gdd_date": "2026-11-10", "active": False},     # 已停種
+            "茄子": {"accumulated_gdd": 36.0, "last_gdd_date": "2026-11-10", "active": True},    # 不在名單
+        }}))
+        msg = G.recalc_winter_crops_once()
+        crops = S.load_state()["crops"]
+        check("白蘿蔔：反推 11/05 起算、6 天 × 11 ＝ 66",
+              crops["白蘿蔔"]["accumulated_gdd"] == 66.0
+              and crops["白蘿蔔"]["gdd_before_recalc"]["cycle_start"] == "2026-11-05"
+              and crops["白蘿蔔"]["gdd_before_recalc"]["accumulated_gdd"] == 36.0, str(crops["白蘿蔔"]))
+        check("反推不出起算日的作物不動、報告照實說", crops["菠菜"]["accumulated_gdd"] == 1000.0
+              and "菠菜：反推不出起算日" in msg, msg)
+        check("停種與不在名單的作物不動",
+              crops["蔥"]["accumulated_gdd"] == 12.0 and crops["茄子"]["accumulated_gdd"] == 36.0)
+        check("只跑一次：留下記號、第二次回 None",
+              G.WINTER_RECALC_ID in S.load_state()["migrations"] and G.recalc_winter_crops_once() is None
+              and S.load_state()["crops"]["白蘿蔔"]["accumulated_gdd"] == 66.0)
+    finally:
+        Su.DB_FILE, S.STATE_FILE = old_db, old_state
+
+
 def main():
     print("===== agribot 行為回歸測試 =====")
     test_classify_confirmation()
@@ -711,6 +788,7 @@ def main():
     test_harvest_calibration()
     test_readonly_toolset()
     test_water_balance()
+    test_winter_gdd_recalc()
     print_model_checklist()
     print(f"\n===== 結果：{_PASS} 通過 / {_FAIL} 失敗 =====")
     sys.exit(1 if _FAIL else 0)

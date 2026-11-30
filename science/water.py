@@ -32,7 +32,7 @@
 _STAGE_BOUNDS = (0.20, 0.55, 0.85)  # <20% 初期；20~55% 發育；55~85% 中期；>85% 後期
 
 # 各作物四階段 Kc：(初期, 中期滿冠, 後期)。發育期在初期與中期間線性內插。
-# 查不到的作物用 DEFAULT。
+# 查不到的作物用 DEFAULT（比對規則見 lookup_kc）。
 _CROP_KC = {
     "空心菜 (Water Spinach)": (0.50, 1.15, 1.00),
     "萵苣 (Lettuce)":         (0.45, 1.00, 0.95),
@@ -44,8 +44,37 @@ _CROP_KC = {
     "馬鈴薯 (Potato)":        (0.45, 1.10, 0.75),
     "玉米 (Corn)":            (0.40, 1.15, 0.70),
     "水稻 (Rice)":            (1.05, 1.20, 0.90),  # 水稻特殊：全程偏高
+    # 2026-12-01 補：秋冬葉菜與根莖菜。中期／後期取自 FAO-56 表 12（小型蔬菜、十字花科），
+    # 表上沒有的作物借同類的值並註明；初期沿用本表葉菜的 0.45（幼苗葉面小、畦面常有覆蓋）。
+    "白蘿蔔":                 (0.45, 0.90, 0.85),  # FAO Radish
+    "菠菜":                   (0.45, 1.00, 0.95),  # FAO Spinach
+    "蔥":                     (0.45, 1.00, 1.00),  # FAO Onion (green)：採收前不落葉，後期不回落
+    "洋蔥":                   (0.45, 1.05, 0.75),  # FAO Onion (dry)：與青蔥分開，後期倒伏乾燥
+    "青花筍":                 (0.45, 1.05, 0.95),  # FAO Broccoli（青花筍為青花菜與芥藍的雜交種）
+    "青花菜":                 (0.45, 1.05, 0.95),  # FAO Broccoli
+    "大頭菜":                 (0.45, 1.05, 0.95),  # 結頭菜，FAO 無專屬值，借十字花科（Cabbage 類）
+    "雞腿芥蘭":               (0.45, 1.05, 0.95),  # FAO 無專屬值，借十字花科
+    "芥藍":                   (0.45, 1.05, 0.95),  # 同上
+    "A菜":                    (0.45, 1.00, 0.95),  # 葉萵苣，同 FAO Lettuce
+    "大葉茼蒿":               (0.45, 1.00, 0.95),  # FAO 無專屬值，借葉菜（Lettuce 類）
+    "茼蒿":                   (0.45, 1.00, 0.95),  # 同上
 }
 _DEFAULT_KC = (0.45, 1.05, 0.85)
+
+
+def lookup_kc(crop_name: str):
+    """
+    查作物的 (初期, 中期, 後期) Kc，回傳 (Kc 三元組, 是否命中)。
+    先精確比對；再看表中哪個作物的中文名出現在使用者取的名字裡（「水果玉米」→玉米、
+    「青蔥」→蔥），同時命中多個時取名字最長者（「洋蔥」不會被「蔥」搶走）。都沒有才用預設。
+    """
+    if crop_name in _CROP_KC:
+        return _CROP_KC[crop_name], True
+    name = str(crop_name or "")
+    hits = [k for k in _CROP_KC if k.split()[0] in name]
+    if hits:
+        return _CROP_KC[max(hits, key=lambda k: len(k.split()[0]))], True
+    return _DEFAULT_KC, False
 
 
 def growth_stage(frac: float) -> str:
@@ -65,7 +94,7 @@ def crop_kc(crop_name: str, frac: float) -> float:
     依作物與成熟進度比例回傳作物係數 Kc。
     初期/中期/後期取固定值，發育期在初期↔中期間線性內插（避免階段邊界跳變）。
     """
-    kc_ini, kc_mid, kc_end = _CROP_KC.get(crop_name, _DEFAULT_KC)
+    (kc_ini, kc_mid, kc_end), _ = lookup_kc(crop_name)
     lo, mid, hi = _STAGE_BOUNDS
     if frac < lo:
         return kc_ini
